@@ -8,6 +8,10 @@
 (define-constant ERR-TICKETS-LOCKED (err u408))
 (define-constant ERR-NO-WINNER (err u409))
 
+(define-constant ERR-SUBSCRIPTION-EXISTS (err u501))
+(define-constant ERR-SUBSCRIPTION-NOT-FOUND (err u502))
+(define-constant ERR-INSUFFICIENT-SUBSCRIPTION (err u503))
+
 (define-data-var lottery-admin principal tx-sender)
 (define-data-var lottery-status (string-ascii 20) "open")
 (define-data-var ticket-price uint u1000000)
@@ -222,4 +226,94 @@
 
 (define-read-only (get-lottery-history (lottery-id-param uint))
   (map-get? lottery-stats { lottery-id: lottery-id-param })
+)
+
+
+
+
+(define-map player-subscriptions
+  principal
+  { balance: uint, tickets-per-lottery: uint, active: bool }
+)
+
+(define-data-var total-subscription-balance uint u0)
+
+(define-read-only (get-subscription-info (player principal))
+  (map-get? player-subscriptions player)
+)
+
+(define-read-only (get-total-subscriptions)
+  (var-get total-subscription-balance)
+)
+
+(define-public (create-subscription (tickets-per-lottery uint))
+  (let ((existing-sub (map-get? player-subscriptions tx-sender)))
+    (asserts! (is-none existing-sub) ERR-SUBSCRIPTION-EXISTS)
+    (asserts! (> tickets-per-lottery u0) ERR-INSUFFICIENT-FUNDS)
+    
+    (map-set player-subscriptions tx-sender
+      { balance: u0, tickets-per-lottery: tickets-per-lottery, active: true }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (fund-subscription (amount uint))
+  (let ((subscription (unwrap! (map-get? player-subscriptions tx-sender) ERR-SUBSCRIPTION-NOT-FOUND)))
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set player-subscriptions tx-sender
+      (merge subscription { balance: (+ (get balance subscription) amount) })
+    )
+    
+    (var-set total-subscription-balance (+ (var-get total-subscription-balance) amount))
+    (ok (+ (get balance subscription) amount))
+  )
+)
+
+(define-public (withdraw-subscription (amount uint))
+  (let ((subscription (unwrap! (map-get? player-subscriptions tx-sender) ERR-SUBSCRIPTION-NOT-FOUND)))
+    (asserts! (>= (get balance subscription) amount) ERR-INSUFFICIENT-SUBSCRIPTION)
+    
+    (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+    
+    (map-set player-subscriptions tx-sender
+      (merge subscription { balance: (- (get balance subscription) amount) })
+    )
+    
+    (var-set total-subscription-balance (- (var-get total-subscription-balance) amount))
+    (ok (- (get balance subscription) amount))
+  )
+)
+
+(define-public (toggle-subscription)
+  (let ((subscription (unwrap! (map-get? player-subscriptions tx-sender) ERR-SUBSCRIPTION-NOT-FOUND)))
+    (map-set player-subscriptions tx-sender
+      (merge subscription { active: (not (get active subscription)) })
+    )
+    
+    (ok (not (get active subscription)))
+  )
+)
+
+(define-public (process-subscription-tickets (player principal))
+  (let 
+    (
+      (subscription (unwrap! (map-get? player-subscriptions player) ERR-SUBSCRIPTION-NOT-FOUND))
+      (total-cost (* (get tickets-per-lottery subscription) (var-get ticket-price)))
+    )
+    (asserts! (get active subscription) (ok u0))
+    (asserts! (>= (get balance subscription) total-cost) (ok u0))
+    (asserts! (is-eq (var-get lottery-status) "open") (ok u0))
+    
+    (map-set player-subscriptions player
+      (merge subscription { balance: (- (get balance subscription) total-cost) })
+    )
+    
+    (var-set total-subscription-balance (- (var-get total-subscription-balance) total-cost))
+    (var-set lottery-pool (+ (var-get lottery-pool) total-cost))
+    
+    (ok (get tickets-per-lottery subscription))
+  )
 )
