@@ -12,6 +12,14 @@
 (define-constant ERR-SUBSCRIPTION-NOT-FOUND (err u502))
 (define-constant ERR-INSUFFICIENT-SUBSCRIPTION (err u503))
 
+(define-constant ERR-REFERRAL-EXISTS (err u601))
+(define-constant ERR-REFERRAL-NOT-FOUND (err u602))
+(define-constant ERR-SELF-REFERRAL (err u603))
+(define-constant ERR-INSUFFICIENT-CREDIT (err u604))
+
+(define-constant REFERRAL-BONUS-PERCENT u5)
+(define-data-var referral-pool uint u0)
+
 (define-data-var lottery-admin principal tx-sender)
 (define-data-var lottery-status (string-ascii 20) "open")
 (define-data-var ticket-price uint u1000000)
@@ -315,5 +323,103 @@
     (var-set lottery-pool (+ (var-get lottery-pool) total-cost))
     
     (ok (get tickets-per-lottery subscription))
+  )
+)
+
+(define-map referrers
+  principal
+  { total-referrals: uint, credits-earned: uint, credits-withdrawn: uint }
+)
+
+(define-map referred-by
+  principal
+  principal
+)
+
+(define-public (register-as-referrer)
+  (let ((existing (map-get? referrers tx-sender)))
+    (asserts! (is-none existing) ERR-REFERRAL-EXISTS)
+    (map-set referrers tx-sender
+      { total-referrals: u0, credits-earned: u0, credits-withdrawn: u0 }
+    )
+    (ok true)
+  )
+)
+
+(define-public (purchase-ticket-with-referral (referrer-address principal))
+  (let 
+    (
+      (current-lottery (var-get lottery-id))
+      (current-tickets (var-get total-tickets))
+      (new-ticket-id (+ current-tickets u1))
+      (current-block (get-current-block-height))
+      (ticket-cost (var-get ticket-price))
+      (referral-bonus (/ (* ticket-cost REFERRAL-BONUS-PERCENT) u100))
+      (existing-tickets (default-to { ticket-count: u0, ticket-ids: (list) } 
+                        (map-get? player-tickets { lottery-id: current-lottery, player: tx-sender })))
+      (referrer-info (unwrap! (map-get? referrers referrer-address) ERR-REFERRAL-NOT-FOUND))
+    )
+    (asserts! (is-eq (var-get lottery-status) "open") ERR-LOTTERY-NOT-OPEN)
+    (asserts! (<= (len (get ticket-ids existing-tickets)) u99) ERR-ALREADY-PURCHASED)
+    (asserts! (not (is-eq tx-sender referrer-address)) ERR-SELF-REFERRAL)
+    
+    (try! (stx-transfer? ticket-cost tx-sender (as-contract tx-sender)))
+    
+    (map-set tickets
+      { lottery-id: current-lottery, ticket-id: new-ticket-id }
+      { owner: tx-sender, purchase-block: current-block, locked: true }
+    )
+    
+    (map-set player-tickets
+      { lottery-id: current-lottery, player: tx-sender }
+      { 
+        ticket-count: (+ (get ticket-count existing-tickets) u1),
+        ticket-ids: (unwrap-panic (as-max-len? (append (get ticket-ids existing-tickets) new-ticket-id) u100))
+      }
+    )
+    
+    (map-set referrers referrer-address
+      {
+        total-referrals: (+ (get total-referrals referrer-info) u1),
+        credits-earned: (+ (get credits-earned referrer-info) referral-bonus),
+        credits-withdrawn: (get credits-withdrawn referrer-info)
+      }
+    )
+    
+    (map-set referred-by tx-sender referrer-address)
+    (var-set referral-pool (+ (var-get referral-pool) referral-bonus))
+    (var-set total-tickets new-ticket-id)
+    (var-set lottery-pool (+ (var-get lottery-pool) (- ticket-cost referral-bonus)))
+    
+    (ok new-ticket-id)
+  )
+)
+
+(define-public (withdraw-referral-credits (amount uint))
+  (let ((referrer-info (unwrap! (map-get? referrers tx-sender) ERR-REFERRAL-NOT-FOUND)))
+    (let ((available-credits (- (get credits-earned referrer-info) (get credits-withdrawn referrer-info))))
+      (asserts! (>= available-credits amount) ERR-INSUFFICIENT-CREDIT)
+      (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+      (map-set referrers tx-sender
+        (merge referrer-info { credits-withdrawn: (+ (get credits-withdrawn referrer-info) amount) })
+      )
+      (var-set referral-pool (- (var-get referral-pool) amount))
+      (ok available-credits)
+    )
+  )
+)
+
+(define-read-only (get-referrer-info (referrer principal))
+  (map-get? referrers referrer)
+)
+
+(define-read-only (get-my-referrer)
+  (map-get? referred-by tx-sender)
+)
+
+(define-read-only (get-available-credits (referrer principal))
+  (match (map-get? referrers referrer)
+    info (ok (- (get credits-earned info) (get credits-withdrawn info)))
+    ERR-REFERRAL-NOT-FOUND
   )
 )
