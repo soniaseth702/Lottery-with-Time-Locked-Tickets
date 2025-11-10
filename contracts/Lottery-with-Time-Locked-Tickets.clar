@@ -18,6 +18,14 @@
 (define-constant ERR-INSUFFICIENT-CREDIT (err u604))
 
 (define-constant REFERRAL-BONUS-PERCENT u5)
+
+(define-constant ERR-INVALID-TIER (err u410))
+(define-constant ERR-TIER-ALREADY-CLAIMED (err u411))
+
+(define-data-var tier-1-percent uint u60)
+(define-data-var tier-2-percent uint u25)
+(define-data-var tier-3-percent uint u15)
+
 (define-data-var referral-pool uint u0)
 
 (define-data-var lottery-admin principal tx-sender)
@@ -421,5 +429,145 @@
   (match (map-get? referrers referrer)
     info (ok (- (get credits-earned info) (get credits-withdrawn info)))
     ERR-REFERRAL-NOT-FOUND
+  )
+)
+
+(define-map prize-tiers
+  { lottery-id: uint }
+  { tier-1: (optional principal), tier-2: (optional principal), tier-3: (optional principal), tier-1-claimed: bool, tier-2-claimed: bool, tier-3-claimed: bool }
+)
+
+(define-private (calculate-tier-prize (tier uint))
+  (let ((pool (var-get lottery-pool)))
+    (if (is-eq tier u1)
+      (/ (* pool (var-get tier-1-percent)) u100)
+      (if (is-eq tier u2)
+        (/ (* pool (var-get tier-2-percent)) u100)
+        (/ (* pool (var-get tier-3-percent)) u100)
+      )
+    )
+  )
+)
+
+(define-private (select-tier-winners)
+  (let 
+    (
+      (total (var-get total-tickets))
+      (seed (generate-random-seed))
+    )
+    (if (>= total u3)
+      {
+        winner-1: (some (+ (mod seed total) u1)),
+        winner-2: (some (+ (mod (+ seed u17) total) u1)),
+        winner-3: (some (+ (mod (+ seed u42) total) u1))
+      }
+      { winner-1: none, winner-2: none, winner-3: none }
+    )
+  )
+)
+
+(define-public (conduct-tiered-draw)
+  (let 
+    (
+      (winners (select-tier-winners))
+      (current-lottery (var-get lottery-id))
+    )
+    (asserts! (is-draw-ready) ERR-DRAW-NOT-READY)
+    (asserts! (is-none (map-get? prize-tiers { lottery-id: current-lottery })) ERR-ALREADY-DRAWN)
+    
+    (match (get winner-1 winners)
+      ticket-1
+      (match (get winner-2 winners)
+        ticket-2
+        (match (get winner-3 winners)
+          ticket-3
+          (let 
+            (
+              (tier-1-owner (get owner (unwrap-panic (map-get? tickets { lottery-id: current-lottery, ticket-id: ticket-1 }))))
+              (tier-2-owner (get owner (unwrap-panic (map-get? tickets { lottery-id: current-lottery, ticket-id: ticket-2 }))))
+              (tier-3-owner (get owner (unwrap-panic (map-get? tickets { lottery-id: current-lottery, ticket-id: ticket-3 }))))
+            )
+            (map-set prize-tiers 
+              { lottery-id: current-lottery }
+              { tier-1: (some tier-1-owner), tier-2: (some tier-2-owner), tier-3: (some tier-3-owner), tier-1-claimed: false, tier-2-claimed: false, tier-3-claimed: false }
+            )
+            (var-set lottery-status "drawn")
+            (ok { tier-1: tier-1-owner, tier-2: tier-2-owner, tier-3: tier-3-owner })
+          )
+          ERR-NO-WINNER
+        )
+        ERR-NO-WINNER
+      )
+      ERR-NO-WINNER
+    )
+  )
+)
+
+(define-public (claim-tiered-prize)
+  (let 
+    (
+      (current-lottery (var-get lottery-id))
+      (tier-info (unwrap! (map-get? prize-tiers { lottery-id: current-lottery }) ERR-NO-WINNER))
+    )
+    (asserts! (are-tickets-unlocked) ERR-TICKETS-LOCKED)
+    
+    (let 
+      (
+        (is-tier-1 (is-eq (some tx-sender) (get tier-1 tier-info)))
+        (is-tier-2 (is-eq (some tx-sender) (get tier-2 tier-info)))
+        (is-tier-3 (is-eq (some tx-sender) (get tier-3 tier-info)))
+      )
+      (asserts! (or is-tier-1 (or is-tier-2 is-tier-3)) ERR-NOT-AUTHORIZED)
+      
+      (if is-tier-1
+        (begin
+          (asserts! (not (get tier-1-claimed tier-info)) ERR-TIER-ALREADY-CLAIMED)
+          (let ((prize (calculate-tier-prize u1)))
+            (try! (as-contract (stx-transfer? prize tx-sender tx-sender)))
+            (map-set prize-tiers { lottery-id: current-lottery } (merge tier-info { tier-1-claimed: true }))
+            (ok prize)
+          )
+        )
+        (if is-tier-2
+          (begin
+            (asserts! (not (get tier-2-claimed tier-info)) ERR-TIER-ALREADY-CLAIMED)
+            (let ((prize (calculate-tier-prize u2)))
+              (try! (as-contract (stx-transfer? prize tx-sender tx-sender)))
+              (map-set prize-tiers { lottery-id: current-lottery } (merge tier-info { tier-2-claimed: true }))
+              (ok prize)
+            )
+          )
+          (begin
+            (asserts! (not (get tier-3-claimed tier-info)) ERR-TIER-ALREADY-CLAIMED)
+            (let ((prize (calculate-tier-prize u3)))
+              (try! (as-contract (stx-transfer? prize tx-sender tx-sender)))
+              (map-set prize-tiers { lottery-id: current-lottery } (merge tier-info { tier-3-claimed: true }))
+              (ok prize)
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-read-only (get-tier-winners (lottery-id-param uint))
+  (map-get? prize-tiers { lottery-id: lottery-id-param })
+)
+
+(define-read-only (get-my-tier)
+  (match (map-get? prize-tiers { lottery-id: (var-get lottery-id) })
+    tier-info
+    (if (is-eq (some tx-sender) (get tier-1 tier-info))
+      (ok u1)
+      (if (is-eq (some tx-sender) (get tier-2 tier-info))
+        (ok u2)
+        (if (is-eq (some tx-sender) (get tier-3 tier-info))
+          (ok u3)
+          ERR-NO-WINNER
+        )
+      )
+    )
+    ERR-NO-WINNER
   )
 )
